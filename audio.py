@@ -9,21 +9,18 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from nltk.tokenize import sent_tokenize
 from nltk.corpus import stopwords
-import nltk
-from gtts import gTTS
 import speech_recognition as sr
 from langdetect import detect
 
-nltk.download('punkt')
-nltk.download('stopwords')
+from upload_safety import private_upload
 
 app = Flask(__name__, static_url_path='/static')
-app.config['UPLOAD_FOLDER'] = 'uploads/'
+app.config['MAX_CONTENT_LENGTH'] = 20 * 1024 * 1024
 
-try:
-    os.makedirs("chunked")
-except:
-    pass
+@app.after_request
+def prevent_cache(response):
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 def preprocess_audio(file_path):
     audio = AudioSegment.from_file(file_path)
@@ -60,13 +57,13 @@ def generate_summary(transcription):
     return summary
 
 
-def transcribe_audio(audio_file, audio):
+def transcribe_audio(scratch, audio):
     # Initialize recognizer
 
     chunks = make_chunks(audio, 2000)
     text = ""
     for i, chunk in enumerate(chunks):
-        chunkName= "./chunked/"+audio_file+"-{0}.wav".format(i)
+        chunkName = str(scratch / f"chunk-{i}.wav")
         chunk.export(chunkName, format="wav")
         file = chunkName
         recognizer = sr.Recognizer()
@@ -78,20 +75,11 @@ def transcribe_audio(audio_file, audio):
         # Recognize speech using Google Web Speech API
         try:
             text += recognizer.recognize_google(audio_data)
-            print(text)
         except sr.UnknownValueError:
             print("Google Web Speech API could not understand the audio")
-        except sr.RequestError as e:
-            print("Could not request results from Google Web Speech API; {0}".format(e))
+        except sr.RequestError:
+            print("Could not request speech recognition results")
     return text
-
-def generate_summary_audio(summary_text, output_path):
-    summaries_folder = 'static/summaries'
-    os.makedirs(summaries_folder, exist_ok=True)
-    output_file = os.path.join(summaries_folder, "summary_audio.mp3")
-    tts = gTTS(text=summary_text, lang='en')
-    tts.save(output_file)
-    return output_file
 
 def identify_language(audio_text):
     try:
@@ -103,20 +91,24 @@ def identify_language(audio_text):
 @app.route('/', methods=['GET', 'POST'])
 def index():
     if request.method == 'POST':
-        file = request.files['file']
-        if file:
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], file.filename)
-            file.save(file_path)
-            audio = preprocess_audio(file_path)
-            features = extract_features(audio)
-            clusters = cluster_audio(features)
-            audio_text = transcribe_audio(file.filename, audio)
-            summary = generate_summary(audio_text)  # Generate summary from the audio text
-            generate_summary_audio(summary, "summary_audio.mp3")
-            language = identify_language(audio_text)
+        file = request.files.get('file')
+        if file and file.filename:
+            try:
+                with private_upload(file) as (file_path, scratch):
+                    audio = preprocess_audio(str(file_path))
+                    # Bound decomposed work independently of compressed upload size.
+                    if len(audio) > 5 * 60 * 1000:
+                        return "Audio exceeds five-minute limit", 413
+                    features = extract_features(audio)
+                    clusters = cluster_audio(features)
+                    audio_text = transcribe_audio(scratch, audio)
+                    summary = generate_summary(audio_text)
+                    language = identify_language(audio_text)
+            except ValueError:
+                return "Invalid audio upload", 400
             return render_template('index.html', transcription=audio_text, summary=summary, language=language)
     return render_template('index.html', summary=None, language=None)
 
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=False)
